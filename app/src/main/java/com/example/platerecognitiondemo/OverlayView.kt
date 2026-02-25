@@ -47,6 +47,9 @@ class OverlayView @JvmOverloads constructor(
     }
 
     override fun onDraw(canvas: Canvas) {
+        // 1) 強制清掉上一幀殘留（透明 overlay 有時會出現視覺殘影）
+        canvas.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
+
         super.onDraw(canvas)
 
         val w = width.toFloat()
@@ -67,6 +70,7 @@ class OverlayView @JvmOverloads constructor(
             val b = min(h, max(topPx, bottomPx))
 
             canvas.drawRect(l, t, r, b, paint)
+
             // ===== 車牌文字標籤（藍底白字）=====
             val label = d.text ?: "PLATE"
 
@@ -76,20 +80,19 @@ class OverlayView @JvmOverloads constructor(
 
             val bgLeft = l
             val bgTop = max(0f, t - textHeight)
-            val bgRight = l + textWidth
-            val bgBottom = bgTop + textHeight
+            val bgRight = (l + textWidth).coerceAtMost(w)
+            val bgBottom = (bgTop + textHeight).coerceAtMost(h)
 
-// 背景
+            // 背景
             canvas.drawRect(bgLeft, bgTop, bgRight, bgBottom, textBgPaint)
 
-// 文字
+            // 文字
             canvas.drawText(
                 label,
                 bgLeft + textPadding,
                 bgBottom - textPadding,
                 textPaint
             )
-
         }
     }
 }

@@ -1,5 +1,6 @@
 package com.example.platerecognitiondemo
 
+import android.util.Size
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -20,52 +21,151 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.Text
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
-import org.opencv.core.Mat
-
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var ocrRec: OcrPpOcrV4RecOnnx
 
-
-    // ---------- OCR ----------
-    private val textRecognizer by lazy {
-        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-    }
-    // ---------- ONNX OCR (CRNN) ----------
-    private lateinit var ocrOnnx: OcrCrnnOnnx
+    /**
+     * 單執行緒：避免 ORT/PP-OCR 同時跑造成抖動與資源競爭
+     */
     private val ocrExecutor = Executors.newSingleThreadExecutor()
 
-    private val ocrBusy = AtomicBoolean(false)
-    private var lastOcrMs = 0L
-    private val OCR_INTERVAL_MS = 220L
+    // ---------- Multi-box OCR state (per box) ----------
+    private data class OcrTrackState(
+        val busy: AtomicBoolean = AtomicBoolean(false),
+        var lastOcrMs: Long = 0L,
 
-    private var stableText: String? = null
-    private var stableCount = 0
-    private val STABLE_TEXT_FRAMES = 3
+        var stableText: String? = null,
+        var stableCount: Int = 0,
 
-    private var lastGoodText: String? = null
-    private var lastGoodTextMs: Long = 0L
+        var lastGoodText: String? = null,
+        var lastGoodTextMs: Long = 0L,
 
-    // OCR target binding (prevents async overwrite)
-    private var currentTargetKey: Long = 0L
-    private var ocrRunningKey: Long = 0L
+        var lastSeenMs: Long = 0L
+    )
+
+    private val ocrTracks = ConcurrentHashMap<Long, OcrTrackState>()
+
+    // ---------- Stable IoU tracker (for per-box OCR identity) ----------
+    private data class TrackBox(
+        val id: Long,
+        var det640: Detection,
+        var lastSeenMs: Long
+    )
+
+    // NOTE: accessed only inside runOnUiThread analyzer block
+    private val boxTracks = LinkedHashMap<Long, TrackBox>()
+    private var nextBoxTrackId: Long = 1L
+
+    private fun assignStableTrackIds(
+        dets640: List<Detection>,
+        nowMs: Long
+    ): List<Pair<Long, Detection>> {
+        if (dets640.isEmpty()) return emptyList()
+
+        // 1) expire old tracks
+        val expireMs = TRACK_EXPIRE_MS
+        val it = boxTracks.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            if (nowMs - e.value.lastSeenMs > expireMs) it.remove()
+        }
+
+        // 2) greedy match by IoU first, then by center distance
+        val unmatchedDetIdx = dets640.indices.toMutableSet()
+        val unmatchedTrackIds = boxTracks.keys.toMutableSet()
+
+        data class Match(val trackId: Long, val detIdx: Int, val iou: Float, val dist: Float)
+
+        val matches = ArrayList<Match>(dets640.size * max(1, boxTracks.size))
+        for (trackId in boxTracks.keys) {
+            val tr = boxTracks[trackId] ?: continue
+            for (i in dets640.indices) {
+                val d = dets640[i]
+                val iouVal = iou(tr.det640, d)
+                val distVal = centerDistanceNorm640(tr.det640, d)
+                matches.add(Match(trackId, i, iouVal, distVal))
+            }
+        }
+
+        // Sort: prefer high IoU, then closer center, then higher score
+        matches.sortWith { a, b ->
+            when {
+                a.iou != b.iou -> (b.iou.compareTo(a.iou))
+                a.dist != b.dist -> (a.dist.compareTo(b.dist))
+                else -> (dets640[b.detIdx].score.compareTo(dets640[a.detIdx].score))
+            }
+        }
+
+        // Thresholds (do not loosen too much, avoid identity swap)
+        val IOU_MATCH_TH = 0.35f
+        val CENTER_MATCH_TH = 0.10f // normalized over 640 (dx+dy)/640
+
+        val assigned = HashMap<Long, Int>() // trackId -> detIdx
+        val usedDet = BooleanArray(dets640.size)
+
+        for (m in matches) {
+            if (!unmatchedTrackIds.contains(m.trackId)) continue
+            if (!unmatchedDetIdx.contains(m.detIdx)) continue
+            if (usedDet[m.detIdx]) continue
+
+            val ok = (m.iou >= IOU_MATCH_TH) || (m.dist <= CENTER_MATCH_TH && m.iou >= 0.15f)
+            if (!ok) continue
+
+            assigned[m.trackId] = m.detIdx
+            usedDet[m.detIdx] = true
+            unmatchedTrackIds.remove(m.trackId)
+            unmatchedDetIdx.remove(m.detIdx)
+        }
+
+        // 3) update matched tracks
+        for ((trackId, detIdx) in assigned) {
+            val tr = boxTracks[trackId] ?: continue
+            tr.det640 = dets640[detIdx]
+            tr.lastSeenMs = nowMs
+        }
+
+        // 4) create new tracks for unmatched detections
+        for (detIdx in unmatchedDetIdx) {
+            val id = nextBoxTrackId++
+            boxTracks[id] = TrackBox(id = id, det640 = dets640[detIdx], lastSeenMs = nowMs)
+        }
+
+        // 5) produce output list aligned to input order: det -> trackId
+        val detToTrack = LongArray(dets640.size) { -1L }
+        for ((trackId, detIdx) in assigned) detToTrack[detIdx] = trackId
+
+        // For newly created tracks: match by object equality on det640 reference/value
+        for ((trackId, tr) in boxTracks) {
+            val idx = dets640.indexOfFirst { it === tr.det640 || it == tr.det640 }
+            if (idx >= 0 && detToTrack[idx] == -1L) detToTrack[idx] = trackId
+        }
+
+        val out = ArrayList<Pair<Long, Detection>>(dets640.size)
+        for (i in dets640.indices) {
+            val tid = detToTrack[i]
+            val finalId = if (tid != -1L) tid else nextBoxTrackId++
+            if (tid == -1L) {
+                boxTracks[finalId] = TrackBox(finalId, dets640[i], nowMs)
+            }
+            out.add(finalId to dets640[i])
+        }
+        return out
+    }
 
     // ---------- UI ----------
     private lateinit var previewView: PreviewView
     private lateinit var overlayView: OverlayView
 
-    // ---------- Camera Control (NEW) ----------
+    // ---------- Camera Control ----------
     private var boundCamera: Camera? = null
     private var scaleGestureDetector: ScaleGestureDetector? = null
     private var tapGestureDetector: GestureDetector? = null
@@ -96,8 +196,6 @@ class MainActivity : ComponentActivity() {
 
         val out = Bitmap.createBitmap(dst, dst, Bitmap.Config.ARGB_8888)
         val canvas = android.graphics.Canvas(out)
-
-        // ✅ Ultralytics 預設 letterbox padding = 114 灰（不是黑底）
         canvas.drawColor(android.graphics.Color.rgb(114, 114, 114))
 
         val padX = (dst - newW) / 2f
@@ -106,7 +204,6 @@ class MainActivity : ComponentActivity() {
 
         return LetterboxResult(out, scale, padX, padY, srcW, srcH)
     }
-
 
     private fun toPx640(d: Detection): Detection {
         val looksNormalized =
@@ -121,7 +218,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun det640ToSrcPx(d640: Detection, lb: LetterboxResult): Detection {
-        // d640: in 0..640 letterbox canvas space (px)
         val l = (d640.left - lb.padX) / lb.scale
         val t = (d640.top - lb.padY) / lb.scale
         val r = (d640.right - lb.padX) / lb.scale
@@ -135,17 +231,12 @@ class MainActivity : ComponentActivity() {
         return d640.copy(left = l2, top = t2, right = r2, bottom = b2)
     }
 
-    /**
-     * Map srcPx -> viewPx using PreviewView fillCenter geometry
-     * (same math as CENTER_CROP)
-     */
     private fun srcPxToViewNorm(srcPx: Detection, srcW: Int, srcH: Int, viewW: Int, viewH: Int): Detection {
         val vw = viewW.toFloat()
         val vh = viewH.toFloat()
         val sw = srcW.toFloat()
         val sh = srcH.toFloat()
 
-        // fillCenter(centerCrop): scale by max, then center
         val scale = max(vw / sw, vh / sh)
         val dx = (vw - sw * scale) * 0.5f
         val dy = (vh - sh * scale) * 0.5f
@@ -158,7 +249,6 @@ class MainActivity : ComponentActivity() {
         val r = mapX(srcPx.right)
         val b = mapY(srcPx.bottom)
 
-        // convert to view norm for OverlayView
         val ln = (l / vw).coerceIn(0f, 1f)
         val tn = (t / vh).coerceIn(0f, 1f)
         val rn = (r / vw).coerceIn(0f, 1f)
@@ -191,37 +281,7 @@ class MainActivity : ComponentActivity() {
         val bcy = (b.top + b.bottom) * 0.5f
         val dx = abs(acx - bcx)
         val dy = abs(acy - bcy)
-        // Normalize by 640 px (Manhattan distance is stable & cheap)
         return (dx + dy) / 640f
-    }
-
-    private fun targetKeyFromDet640(d: Detection): Long {
-        // Quantize center to reduce jitter; key changes only when target truly moves
-        val cx = ((d.left + d.right) * 0.5f) / 640f
-        val cy = ((d.top + d.bottom) * 0.5f) / 640f
-        val qx = (cx / 0.05f).toInt().coerceIn(0, 999)
-        val qy = (cy / 0.05f).toInt().coerceIn(0, 999)
-        return (qx.toLong() shl 32) or (qy.toLong() and 0xFFFFFFFFL)
-    }
-
-    private fun isTargetChanged(prev: Detection?, now: Detection?): Boolean {
-        if (prev == null || now == null) return false
-        val i = iou(prev, now)
-        val c = centerDistanceNorm640(prev, now)
-        return (i < IOU_SWITCH_TH) || (c > CENTER_SWITCH_TH)
-    }
-
-    private fun resetOcrState(reason: String) {
-        stableText = null
-        stableCount = 0
-        lastGoodText = null
-        lastGoodTextMs = 0L
-
-        // allow OCR immediately after target change
-        lastOcrMs = 0L
-        ocrBusy.set(false)
-
-        Log.d("OCRRST", "resetOcrState: $reason")
     }
 
     private fun plateScorePx(d: Detection): Float {
@@ -242,7 +302,6 @@ class MainActivity : ComponentActivity() {
             else -> 0.60f
         }
 
-
         val hScore = when {
             hNorm < 0.015f -> 0.3f
             hNorm < 0.060f -> 1.0f
@@ -250,7 +309,6 @@ class MainActivity : ComponentActivity() {
             else -> 0.75f
         }
 
-        // ✅ 改這裡：上半部不再直接 0 分，避免真車牌在高角度/偏上位置被判死
         val yScore = when {
             cyNorm < 0.20f -> 0.10f
             cyNorm < 0.35f -> 0.60f
@@ -269,11 +327,9 @@ class MainActivity : ComponentActivity() {
         return 0.40f * arScore + 0.25f * hScore + 0.20f * yScore + 0.15f * aScore
     }
 
-
     private fun pickBest(candidates: List<Detection>, prev: Detection?): Detection? {
         if (candidates.isEmpty()) return null
         if (prev == null) return candidates.maxByOrNull { it.score }
-
         val best = candidates.maxByOrNull { d -> iou(d, prev) * 10f + d.score }
         val bestIou = if (best != null) iou(best, prev) else 0f
         return if (best != null && bestIou >= 0.25f) best else candidates.maxByOrNull { it.score }
@@ -296,7 +352,6 @@ class MainActivity : ComponentActivity() {
         return d.copy(left = l, top = t, right = r, bottom = b)
     }
 
-    // OCR crop from ORIGINAL bmp using srcPx
     private fun cropFromSrcBitmap(src: Bitmap, srcPx: Detection): Bitmap? {
         val cx = (srcPx.left + srcPx.right) * 0.5f
         val cy = (srcPx.top + srcPx.bottom) * 0.5f
@@ -304,9 +359,8 @@ class MainActivity : ComponentActivity() {
         val w0 = (srcPx.right - srcPx.left).coerceAtLeast(1f)
         val h0 = (srcPx.bottom - srcPx.top).coerceAtLeast(1f)
 
-        // ===== OCR-friendly target =====
-        val targetAr = 2.8f                 // 台灣車牌實測最穩
-        val targetH = max(h0 * 2.2f, SRC_OCR_MIN_H_PX.toFloat())
+        val targetAr = 2.6f
+        val targetH = max(h0 * 1.25f, SRC_OCR_MIN_H_PX.toFloat())
         val targetW = targetH * targetAr
 
         val l = (cx - targetW * 0.5f).toInt().coerceIn(0, src.width - 1)
@@ -319,12 +373,9 @@ class MainActivity : ComponentActivity() {
         val hh = b - t
 
         if (ww < SRC_OCR_MIN_W_PX || hh < SRC_OCR_MIN_H_PX) return null
-
         return Bitmap.createBitmap(src, l, t, ww, hh)
     }
 
-
-    // Ensure OCR input has enough pixels (key for mid-distance)
     private fun ensureMinOcrHeight(roi: Bitmap): Bitmap {
         if (roi.height >= OCR_MIN_HEIGHT_PX) return roi
         val scale = OCR_MIN_HEIGHT_PX.toFloat() / roi.height.toFloat()
@@ -333,17 +384,142 @@ class MainActivity : ComponentActivity() {
         return Bitmap.createScaledBitmap(roi, newW, newH, true)
     }
 
+    // ===== OCR ROI tighten: auto find text band (vertical crop) =====
+    private fun tightenTextBandVerticalForOcr(bmp: Bitmap): Bitmap? {
+        try {
+            if (bmp.width < 80 || bmp.height < 40) return null
+
+            val rgba = org.opencv.core.Mat()
+            org.opencv.android.Utils.bitmapToMat(bmp, rgba)
+            if (rgba.empty()) return null
+
+            val gray = org.opencv.core.Mat()
+            org.opencv.imgproc.Imgproc.cvtColor(rgba, gray, org.opencv.imgproc.Imgproc.COLOR_RGBA2GRAY)
+
+            // Normalize a bit to reduce exposure variance
+            val blur = org.opencv.core.Mat()
+            org.opencv.imgproc.Imgproc.GaussianBlur(gray, blur, org.opencv.core.Size(3.0, 3.0), 0.0)
+
+            // Use horizontal gradient (Sobel X): text strokes create strong vertical edges
+            val gradX = org.opencv.core.Mat()
+            org.opencv.imgproc.Imgproc.Sobel(
+                blur,
+                gradX,
+                org.opencv.core.CvType.CV_16S,
+                1,
+                0,
+                3
+            )
+            val absGradX = org.opencv.core.Mat()
+            org.opencv.core.Core.convertScaleAbs(gradX, absGradX)
+
+            val h = absGradX.rows()
+            val w = absGradX.cols()
+            if (h <= 1 || w <= 1) return null
+
+            // Row energy = sum(|gradX|) per row (use reduce for speed)
+            val rowSum = org.opencv.core.Mat()
+            org.opencv.core.Core.reduce(absGradX, rowSum, 1, org.opencv.core.Core.REDUCE_SUM, org.opencv.core.CvType.CV_32F)
+
+            // Extract to float array
+            val energies = FloatArray(h)
+            rowSum.get(0, 0, energies)
+
+            // Smooth with moving average (window ~ 5% of height, odd)
+            var win = (h * 0.05f).toInt().coerceIn(5, 31)
+            if (win % 2 == 0) win += 1
+            val half = win / 2
+            val sm = FloatArray(h)
+            for (y in 0 until h) {
+                var s = 0.0
+                var c = 0
+                val y0 = (y - half).coerceAtLeast(0)
+                val y1 = (y + half).coerceAtMost(h - 1)
+                for (yy in y0..y1) {
+                    s += energies[yy].toDouble()
+                    c++
+                }
+                sm[y] = (s / c).toFloat()
+            }
+
+            // Compute mean/std to set threshold
+            var mean = 0.0
+            for (v in sm) mean += v.toDouble()
+            mean /= h.toDouble()
+
+            var varSum = 0.0
+            for (v in sm) {
+                val dv = v.toDouble() - mean
+                varSum += dv * dv
+            }
+            val std = kotlin.math.sqrt(varSum / h.toDouble()).coerceAtLeast(1e-6)
+
+            // Threshold: mean + k*std (k tuned for text band separation)
+            val thr = (mean + 0.7 * std).toFloat()
+
+            // Find best contiguous band above threshold (prefer wider band)
+            var bestStart = -1
+            var bestEnd = -1
+            var bestLen = 0
+
+            var curStart = -1
+            for (y in 0 until h) {
+                val on = sm[y] >= thr
+                if (on) {
+                    if (curStart < 0) curStart = y
+                } else {
+                    if (curStart >= 0) {
+                        val curEnd = y - 1
+                        val len = curEnd - curStart + 1
+                        if (len > bestLen) {
+                            bestLen = len
+                            bestStart = curStart
+                            bestEnd = curEnd
+                        }
+                        curStart = -1
+                    }
+                }
+            }
+            if (curStart >= 0) {
+                val curEnd = h - 1
+                val len = curEnd - curStart + 1
+                if (len > bestLen) {
+                    bestLen = len
+                    bestStart = curStart
+                    bestEnd = curEnd
+                }
+            }
+
+            // Band sanity: must be a reasonable portion of height
+            if (bestStart < 0 || bestEnd < 0) return null
+            val bandH = bestEnd - bestStart + 1
+            if (bandH < (h * 0.25f).toInt()) return null
+            if (bandH > (h * 0.95f).toInt()) return null
+
+            // Expand a bit to keep full glyph strokes
+            val pad = (h * 0.08f).toInt().coerceIn(6, h / 4)
+            val y0 = (bestStart - pad).coerceAtLeast(0)
+            val y1 = (bestEnd + pad).coerceAtMost(h - 1)
+            val outH = (y1 - y0 + 1).coerceAtLeast(1)
+
+            // Crop bitmap
+            val tightened = Bitmap.createBitmap(bmp, 0, y0, bmp.width, outH)
+            return tightened
+        } catch (_: Throwable) {
+            return null
+        }
+    }
+
     // ===== OpenCV ROI rectify (minAreaRect + perspective warp) =====
+// ===== OpenCV ROI rectify (minAreaRect + perspective warp) =====
     private fun rectifyPlateRoiForOcr(srcRoi: Bitmap): Bitmap? {
         try {
             if (srcRoi.width < 80 || srcRoi.height < 40) return null
 
-            // Convert Bitmap -> Mat (RGBA)
             val rgba = org.opencv.core.Mat()
             org.opencv.android.Utils.bitmapToMat(srcRoi, rgba)
             if (rgba.empty()) return null
 
-            // Gray + blur + edges
             val gray = org.opencv.core.Mat()
             org.opencv.imgproc.Imgproc.cvtColor(rgba, gray, org.opencv.imgproc.Imgproc.COLOR_RGBA2GRAY)
 
@@ -353,7 +529,6 @@ class MainActivity : ComponentActivity() {
             val edges = org.opencv.core.Mat()
             org.opencv.imgproc.Imgproc.Canny(blur, edges, 60.0, 160.0)
 
-            // Find contours
             val contours = ArrayList<org.opencv.core.MatOfPoint>()
             val hierarchy = org.opencv.core.Mat()
             org.opencv.imgproc.Imgproc.findContours(
@@ -365,14 +540,13 @@ class MainActivity : ComponentActivity() {
             )
             if (contours.isEmpty()) return null
 
-            // Pick best contour by area + plausible aspect
             val imgArea = (srcRoi.width.toDouble() * srcRoi.height.toDouble()).coerceAtLeast(1.0)
             var bestRect: org.opencv.core.RotatedRect? = null
             var bestScore = 0.0
 
             for (c in contours) {
                 val area = org.opencv.imgproc.Imgproc.contourArea(c)
-                if (area < imgArea * 0.02) continue // too small -> noise
+                if (area < imgArea * 0.02) continue
 
                 val c2f = org.opencv.core.MatOfPoint2f(*c.toArray())
                 val rr = org.opencv.imgproc.Imgproc.minAreaRect(c2f)
@@ -380,11 +554,8 @@ class MainActivity : ComponentActivity() {
                 val w = rr.size.width.coerceAtLeast(1.0)
                 val h = rr.size.height.coerceAtLeast(1.0)
                 val ar = maxOf(w, h) / minOf(w, h)
-
-                // plate-like constraints (in ROI space)
                 if (ar < 1.2 || ar > 8.0) continue
 
-                // score: prefer larger + more plate-like
                 val score = area * (1.0 + (ar - 1.2) * 0.08)
                 if (score > bestScore) {
                     bestScore = score
@@ -394,7 +565,6 @@ class MainActivity : ComponentActivity() {
 
             val rr = bestRect ?: return null
 
-            // Get 4 corner points
             val pts = arrayOf(
                 org.opencv.core.Point(),
                 org.opencv.core.Point(),
@@ -405,7 +575,6 @@ class MainActivity : ComponentActivity() {
 
             val ordered = orderQuadPoints(pts)
 
-            // Compute target size
             val wA = dist(ordered[2], ordered[3])
             val wB = dist(ordered[1], ordered[0])
             val hA = dist(ordered[1], ordered[2])
@@ -414,7 +583,6 @@ class MainActivity : ComponentActivity() {
             var dstW = maxOf(wA, wB)
             var dstH = maxOf(hA, hB)
 
-            // Ensure width is the long side for plate
             if (dstH > dstW) {
                 val tmp = dstW
                 dstW = dstH
@@ -443,20 +611,24 @@ class MainActivity : ComponentActivity() {
             )
             if (warped.empty()) return null
 
-            // Convert back to Bitmap
             val outBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
             org.opencv.android.Utils.matToBitmap(warped, outBmp)
 
-            // Light tighten: remove top/bottom margins (OCR wants strokes to occupy height)
-            val cutTop = (outBmp.height * 0.10f).toInt().coerceAtMost(outBmp.height / 3)
-            val cutBot = (outBmp.height * 0.10f).toInt().coerceAtMost(outBmp.height / 3)
-            val y = cutTop
-            val h2 = (outBmp.height - cutTop - cutBot).coerceAtLeast(1)
+            // 1) Prefer adaptive vertical tighten to keep only text band
+            val tightenedAdaptive = tightenTextBandVerticalForOcr(outBmp)
+            val tightened1 = if (tightenedAdaptive != null) {
+                tightenedAdaptive
+            } else {
+                // 2) Fallback: your original fixed cut (10%/10%)
+                val cutTop = (outBmp.height * 0.10f).toInt().coerceAtMost(outBmp.height / 3)
+                val cutBot = (outBmp.height * 0.10f).toInt().coerceAtMost(outBmp.height / 3)
+                val y = cutTop
+                val h2 = (outBmp.height - cutTop - cutBot).coerceAtLeast(1)
+                Bitmap.createBitmap(outBmp, 0, y, outBmp.width, h2)
+            }
 
-            val tightened = Bitmap.createBitmap(outBmp, 0, y, outBmp.width, h2)
-
-            // Optional: ensure height not too tiny before OCR (reuse your scaler)
-            return ensureMinOcrHeight(tightened)
+            // 3) Ensure minimum OCR height for your rec input stability
+            return ensureMinOcrHeight(tightened1)
         } catch (t: Throwable) {
             Log.e("OCRRECT", "rectifyPlateRoiForOcr failed", t)
             return null
@@ -464,9 +636,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun orderQuadPoints(pts: Array<org.opencv.core.Point>): Array<org.opencv.core.Point> {
-        // Order: [top-left, top-right, bottom-right, bottom-left]
         val list = pts.toList()
-
         val sumSorted = list.sortedBy { it.x + it.y }
         val diffSorted = list.sortedBy { it.y - it.x }
 
@@ -484,30 +654,48 @@ class MainActivity : ComponentActivity() {
         return kotlin.math.sqrt(dx * dx + dy * dy)
     }
 
-    private fun maybeDumpOcrRoiPair(before: Bitmap, after: Bitmap, targetKey: Long) {
-        if (!OCR_DUMP_ENABLED) return
-        try {
-            val ts = System.currentTimeMillis()
-            saveJpegToAppExternal(before, "ocr_dump", "ocr_before_${ts}_k${targetKey}_${before.width}x${before.height}.jpg", 90)
-            saveJpegToAppExternal(after,  "ocr_dump", "ocr_after_${ts}_k${targetKey}_${after.width}x${after.height}.jpg", 90)
-            Log.d("OCRDUMP", "saved before/after pair ts=$ts key=$targetKey")
-        } catch (t: Throwable) {
-            Log.e("OCRDUMP", "pair dump failed", t)
-        }
-    }
-
-
     private fun normalizePlateText(raw: String): String {
-        return raw.uppercase()
+        val t0 = raw.uppercase()
             .replace(" ", "")
-            .replace("-", "")
             .replace("\n", "")
+            .replace("\r", "")
+            .replace("-", "")
             .trim()
             .filter { it in 'A'..'Z' || it in '0'..'9' }
+
+        if (t0.isBlank()) return t0
+
+        val t = if (t0.length == 7 &&
+            t0[0] in 'A'..'Z' &&
+            t0.substring(1, 4).all { it.isDigit() } &&
+            t0.substring(4, 7).all { it in 'A'..'Z' }
+        ) {
+            t0.substring(1)
+        } else {
+            t0
+        }
+
+        if (t.length == 6 && t.substring(0, 3).all { it.isDigit() } && t.substring(3, 6).all { it in 'A'..'Z' }) {
+            return t.substring(0, 3) + "-" + t.substring(3, 6)
+        }
+        // AAA### -> AAA-###
+        if (t.length == 6 && t.substring(0, 3).all { it in 'A'..'Z' } && t.substring(3, 6).all { it.isDigit() }) {
+            return t.substring(0, 3) + "-" + t.substring(3, 6)
+        }
+        if (t.length == 7 && t.substring(0, 3).all { it in 'A'..'Z' } && t.substring(3, 7).all { it.isDigit() }) {
+            return t.substring(0, 3) + "-" + t.substring(3, 7)
+        }
+        if (t.length == 6 && t.substring(0, 2).all { it in 'A'..'Z' } && t.substring(2, 6).all { it.isDigit() }) {
+            return t.substring(0, 2) + "-" + t.substring(2, 6)
+        }
+        return t
     }
 
     private fun isLikelyPlateText(raw: String): Boolean {
-        val t = normalizePlateText(raw)
+        // normalizePlateText() 可能會插入 '-'（例如 125-LVX / ABC-1234）
+        // strong 判斷要以「去除分隔符後」的純字母數字來做
+        val tNorm = normalizePlateText(raw)
+        val t = tNorm.replace("-", "")
 
         if (t.length !in 5..8) return false
 
@@ -515,87 +703,39 @@ class MainActivity : ComponentActivity() {
         val hasDigit = t.any { it in '0'..'9' }
         if (!hasLetter || !hasDigit) return false
 
-        val re1 = Regex("^[A-Z]{2,3}[0-9]{3,4}$")
-        if (re1.matches(t)) return true
+        // 常見台灣格式（去掉 '-' 後）
+        val reA = Regex("^[A-Z]{2,3}[0-9]{3,4}$") // AB1234 / ABC1234 / AB123
+        val reB = Regex("^[0-9]{3}[A-Z]{3}$")     // 125LVX
+        val reC = Regex("^[A-Z0-9]+$")            // fallback：只要是純英數（已移除 '-'）
 
-        val re2 = Regex("^[A-Z0-9]+$")
-        return re2.matches(t)
+        return reA.matches(t) || reB.matches(t) || reC.matches(t)
     }
-
-    // Pick best candidate from MLKit result (avoid garbage like 8889ANE"E)
-    private fun pickBestPlateCandidate(result: Text): String? {
-        val candidates = ArrayList<String>(16)
-
-        // Add line-level candidates first (usually best)
-        for (block in result.textBlocks) {
-            for (line in block.lines) {
-                val s = line.text
-                if (s.isNotBlank()) candidates.add(s)
-            }
-        }
-
-        // Also add whole text as fallback
-        if (result.text.isNotBlank()) candidates.add(result.text)
-
-        var best: String? = null
-        var bestScore = Int.MIN_VALUE
-
-        val strict = Regex("^[A-Z]{2,3}[0-9]{3,4}$")
-
-        for (c in candidates) {
-            val n = normalizePlateText(c)
-            if (n.isBlank()) continue
-
-            var score = 0
-            if (strict.matches(n)) score += 100
-            if (n.length in 5..8) score += 20
-
-            val letters = n.count { it in 'A'..'Z' }
-            val digits = n.count { it in '0'..'9' }
-            if (letters >= 2) score += 5
-            if (digits >= 3) score += 5
-
-            // penalize too-long (already filtered by normalize but keep safe)
-            if (n.length > 8) score -= 50
-
-            if (score > bestScore) {
-                bestScore = score
-                best = n
-            }
-        }
-        return best
-    }
-
     // ---------- Params / State ----------
     companion object {
         private const val INPUT_SIZE = 640
         private const val EDGE_MARGIN_NORM = 0.02f
         private const val EDGE_MARGIN_HARD_NORM = 0.015f
-        private const val STABLE_FRAMES_REQUIRED = 2
-        private const val EMA_ALPHA = 0.35f
+        private const val STABLE_FRAMES_REQUIRED = 1
+        private const val EMA_ALPHA = 0.70f
 
-        private const val KEEP_TEXT_MS = 1000L
+        private const val KEEP_TEXT_MS = 4000L
 
-        // Target-change thresholds (640 space)
         private const val IOU_SWITCH_TH = 0.20f
         private const val CENTER_SWITCH_TH = 0.25f
 
-        // OCR src-space min size
-        private const val SRC_OCR_MIN_W_PX = 120
-        private const val SRC_OCR_MIN_H_PX = 40
+        private const val SRC_OCR_MIN_W_PX = 72
+        private const val SRC_OCR_MIN_H_PX = 22
 
-        // OCR upscale constraints
-        private const val OCR_MIN_HEIGHT_PX = 128
-        private const val OCR_MAX_HEIGHT_PX = 320
-        private const val OCR_MAX_WIDTH_PX = 640
+        private const val OCR_MIN_HEIGHT_PX = 160
+        private const val OCR_MAX_HEIGHT_PX = 448
+        private const val OCR_MAX_WIDTH_PX = 768
 
-        // ===== OCR ROI dump (for hardcase dataset) =====
-        private const val OCR_DUMP_ENABLED = true
-        private const val OCR_DUMP_EVERY_N = 3          // 每 N 次存 1 張，避免爆量
-        private const val OCR_DUMP_MIN_W_PX = 140       // ROI 太小就不存
-        private const val OCR_DUMP_MIN_H_PX = 50
+        // Multi-box OCR 控制
+        private const val OCR_INTERVAL_MS = 120L
+        private const val MAX_OCR_PER_FRAME = 2
+        private const val TRACK_EXPIRE_MS = 2500L
 
-
+        // (保留你原本的 tracking state：框穩定性仍以「主框」為主)
         private var stableDet640: Detection? = null
         private var stableFrames = 0
         private var emaDet640: Detection? = null
@@ -604,6 +744,7 @@ class MainActivity : ComponentActivity() {
         private var lostFrames = 0
         private const val LOST_FRAMES_TOLERANCE = 8
 
+        // evidence 保留（但 OCR 不再影響框）
         private var plateEvidence = -6
         private const val PLATE_EVIDENCE_MAX = 10
         private const val PLATE_EVIDENCE_UNLOCK_TH = -50
@@ -616,7 +757,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // ===== OpenCV init (required for minAreaRect + warp) =====
         run {
             val ok = org.opencv.android.OpenCVLoader.initDebug()
             Log.d("OPENCV", "initDebug=$ok")
@@ -629,12 +769,10 @@ class MainActivity : ComponentActivity() {
         overlayView = findViewById(R.id.overlayView)
         overlayView.bringToFront()
 
-        // NEW: enable gestures (Zoom + Tap-to-Focus)
         setupCameraGestures()
 
         yolo = YoloOnnx(this, "best.onnx", INPUT_SIZE)
         yuvToRgb = YuvToRgbConverter(this)
-
 
         if (allPermissionsGranted()) startCamera()
         else ActivityCompat.requestPermissions(this, REQUIRED_PERMISSIONS, REQ_CODE)
@@ -643,18 +781,11 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         try { yolo.close() } catch (_: Exception) {}
-        try { ocrOnnx.close() } catch (_: Exception) {}
         try { ocrRec.close() } catch (_: Exception) {}
         ocrExecutor.shutdown()
         cameraExecutor.shutdown()
-
     }
 
-    /**
-     * NEW: PreviewView gestures
-     * - Pinch-to-zoom via camera.cameraControl.setZoomRatio()
-     * - Tap-to-focus via FocusMeteringAction
-     */
     private fun setupCameraGestures() {
         scaleGestureDetector = ScaleGestureDetector(this,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -666,7 +797,6 @@ class MainActivity : ComponentActivity() {
                     val minR = zoomState.minZoomRatio
                     val maxR = zoomState.maxZoomRatio
 
-                    // scaleFactor > 1 => zoom in, < 1 => zoom out
                     val target = (current * detector.scaleFactor).coerceIn(minR, maxR)
                     cam.cameraControl.setZoomRatio(target)
                     return true
@@ -713,14 +843,30 @@ class MainActivity : ComponentActivity() {
 
             val rotation = previewView.display.rotation
 
+            val resolutionSelector =
+                androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(
+                        androidx.camera.core.resolutionselector.AspectRatioStrategy(
+                            AspectRatio.RATIO_16_9,
+                            androidx.camera.core.resolutionselector.AspectRatioStrategy.FALLBACK_RULE_AUTO
+                        )
+                    )
+                    .setResolutionStrategy(
+                        androidx.camera.core.resolutionselector.ResolutionStrategy(
+                            Size(2560, 1440),
+                            androidx.camera.core.resolutionselector.ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                        )
+                    )
+                    .build()
+
             val preview = Preview.Builder()
-                .setTargetAspectRatio(AspectRatio.RATIO_16_9)
+                .setResolutionSelector(resolutionSelector)
                 .setTargetRotation(rotation)
                 .build()
                 .also { it.setSurfaceProvider(previewView.surfaceProvider) }
 
             val analysis = ImageAnalysis.Builder()
-                .setTargetAspectRatio(AspectRatio.RATIO_16_9)
+                .setResolutionSelector(resolutionSelector)
                 .setTargetRotation(rotation)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
@@ -728,6 +874,14 @@ class MainActivity : ComponentActivity() {
             analysis.setAnalyzer(cameraExecutor) { imageProxy ->
                 try {
                     val bmp = imageProxyToBitmap(imageProxy)
+                    Log.d("CAMSIZE", "bmp=${bmp.width}x${bmp.height}")
+
+                    Log.d(
+                        "CAMSRC",
+                        "proxy=${imageProxy.width}x${imageProxy.height} rotDeg=${imageProxy.imageInfo.rotationDegrees} " +
+                                "view=${previewView.width}x${previewView.height} dispRot=${previewView.display.rotation}"
+                    )
+                    Log.d("CAMSRC", "bmpAfterConvert=${bmp.width}x${bmp.height}")
 
                     val lb = letterboxTo640(bmp, INPUT_SIZE)
                     val bmp640 = lb.bmp640
@@ -743,81 +897,28 @@ class MainActivity : ComponentActivity() {
                             return@runOnUiThread
                         }
 
-                        // --- 1) normalize model output to px640 ---
                         val detsPx = dets.map { toPx640(it) }
 
-                        // --- 1.5) edge-margin filter (kills border FPs on black/no-plate scenes) ---
                         fun isNearEdge640(d: Detection, marginNorm: Float): Boolean {
                             val m = (marginNorm * 640f).coerceAtLeast(0f)
                             return (d.left <= m) || (d.top <= m) ||
                                     (d.right >= 640f - m) || (d.bottom >= 640f - m)
                         }
 
-                        // filter first (DO NOT put debug inside lambda)
                         val detsNoEdge = detsPx.filter { d ->
                             val margin = if (d.score >= 0.70f) EDGE_MARGIN_HARD_NORM else EDGE_MARGIN_NORM
                             !isNearEdge640(d, marginNorm = margin)
                         }
 
-                        // --- 2) score gate (first stage) ---
                         val strong = detsNoEdge.filter { it.score >= 0.15f }
                         if (strong.isEmpty()) {
                             resetTrack()
-                            resetOcrState("no strong dets")
+                            cleanupOcrTracks(System.currentTimeMillis())
                             overlayView.setDetections(emptyList())
                             return@runOnUiThread
                         }
 
-                        // ---------- DEBUG: inspect top candidates BEFORE gates ----------
-                        run {
-                            val top = detsNoEdge
-                                .sortedByDescending { it.score }
-                                .take(5)
-
-                            val sb = StringBuilder()
-                            sb.append("TOP5 detsNoEdge: n=").append(detsNoEdge.size).append('\n')
-
-                            for ((idx, d0) in top.withIndex()) {
-                                val w = (d0.right - d0.left).coerceAtLeast(1f)
-                                val h = (d0.bottom - d0.top).coerceAtLeast(1f)
-                                val ar = w / h
-                                val hNorm = h / 640f
-                                val cyNorm = ((d0.top + d0.bottom) * 0.5f) / 640f
-                                val areaNorm = (w * h) / (640f * 640f)
-                                val ps = plateScorePx(d0)
-
-                                sb.append("#").append(idx)
-                                    .append(" score=").append(String.format("%.3f", d0.score))
-                                    .append(" ar=").append(String.format("%.2f", ar))
-                                    .append(" hN=").append(String.format("%.3f", hNorm))
-                                    .append(" aN=").append(String.format("%.5f", areaNorm))
-                                    .append(" cy=").append(String.format("%.3f", cyNorm))
-                                    .append(" pS=").append(String.format("%.3f", ps))
-                                    .append(" box=(")
-                                    .append(String.format("%.0f", d0.left)).append(',')
-                                    .append(String.format("%.0f", d0.top)).append(',')
-                                    .append(String.format("%.0f", d0.right)).append(',')
-                                    .append(String.format("%.0f", d0.bottom)).append(')')
-                                    .append('\n')
-                            }
-
-                            Log.d("GATEDBG", sb.toString())
-                        }
-// ---------- DEBUG end ----------
-
-
-                        // --- 3) plate-like gate ---
-// 分段：Tiny(最遠) / Normal(中距) / Huge(最近)
-// 目標：兩端也能過 gate，但不放掉無牌假框
-
                         val plateLike = ArrayList<Detection>(strong.size)
-
-                        var failAr = 0
-                        var failSizeLow = 0
-                        var failSizeHigh = 0
-                        var failScoreMin = 0
-                        var failThr = 0
-                        var failHuge = 0
 
                         for (d in strong) {
                             val w = (d.right - d.left).coerceAtLeast(1f)
@@ -826,45 +927,28 @@ class MainActivity : ComponentActivity() {
                             val hNorm = h / 640f
                             val areaNorm = (w * h) / (640f * 640f)
 
-                            // ---- Bucket classify ----
                             val isTiny = areaNorm < 0.0012f || hNorm < 0.020f
                             val isSmall = areaNorm < 0.0040f
                             val isHuge = areaNorm > 0.025f || hNorm > 0.120f
 
-                            // ---- Hard constraints (形狀) : bucket-aware ----
                             val arMin = when {
                                 isHuge -> 1.15f
                                 isTiny -> 1.35f
                                 else -> 1.50f
                             }
-                            if (ar < arMin || ar > 7.2f) {
-                                failAr++
-                                continue
-                            }
+                            if (ar < arMin || ar > 7.2f) continue
 
-                            // ---- Size constraints ----
-                            if (hNorm < 0.012f || areaNorm < 0.00018f) {
-                                failSizeLow++
-                                continue
-                            }
-                            if (hNorm > 0.55f || areaNorm > 0.60f) {
-                                failSizeHigh++
-                                continue
-                            }
+                            if (hNorm < 0.012f || areaNorm < 0.00018f) continue
+                            if (hNorm > 0.55f || areaNorm > 0.60f) continue
 
-                            // ---- Dynamic confidence gate ----
                             val scoreMin = when {
                                 isHuge -> 0.30f
                                 isTiny -> 0.26f
                                 isSmall -> 0.34f
                                 else -> 0.42f
                             }
-                            if (d.score < scoreMin) {
-                                failScoreMin++
-                                continue
-                            }
+                            if (d.score < scoreMin) continue
 
-                            // ---- Soft plate score gate ----
                             val ps = plateScorePx(d)
                             val thr = when {
                                 isHuge -> 0.50f
@@ -872,39 +956,22 @@ class MainActivity : ComponentActivity() {
                                 isSmall -> 0.52f
                                 else -> 0.55f
                             }
-                            if (ps < thr) {
-                                failThr++
-                                continue
-                            }
+                            if (ps < thr) continue
 
-                            // ---- Huge guard ----
                             if (isHuge) {
-                                if (d.score < 0.38f || ps < 0.55f) {
-                                    failHuge++
-                                    continue
-                                }
+                                if (d.score < 0.38f || ps < 0.55f) continue
                             }
 
                             plateLike.add(d)
                         }
 
-                        Log.d(
-                            "GATECNT",
-                            "strong=${strong.size} pass=${plateLike.size} " +
-                                    "failAr=$failAr failSizeLow=$failSizeLow failSizeHigh=$failSizeHigh " +
-                                    "failScoreMin=$failScoreMin failThr=$failThr failHuge=$failHuge"
-                        )
-
                         if (plateLike.isEmpty()) {
                             resetTrack()
-                            resetOcrState("no plate-like dets")
+                            cleanupOcrTracks(System.currentTimeMillis())
                             overlayView.setDetections(emptyList())
                             return@runOnUiThread
                         }
 
-
-
-                        // --- 4) select best (tracking) in 640 space ---
                         val bestRaw640: Detection? = if (!isLocked) {
                             pickBest(plateLike, stableDet640)
                         } else {
@@ -938,11 +1005,10 @@ class MainActivity : ComponentActivity() {
                                     lostFrames++
                                     if (lostFrames > LOST_FRAMES_TOLERANCE) {
                                         resetTrack()
-                                        resetOcrState("lostFrames overflow")
+                                        cleanupOcrTracks(System.currentTimeMillis())
                                         overlayView.setDetections(emptyList())
                                         return@runOnUiThread
                                     }
-                                    // tolerate: keep previous for stability
                                     prev
                                 }
                             }
@@ -950,19 +1016,16 @@ class MainActivity : ComponentActivity() {
 
                         if (bestRaw640 == null) {
                             resetTrack()
-                            resetOcrState("bestRaw640 null")
+                            cleanupOcrTracks(System.currentTimeMillis())
                             overlayView.setDetections(emptyList())
                             return@runOnUiThread
                         }
 
-                        // --- stable frames in 640 space ---
                         val prevStable = stableDet640
                         val closeEnough = if (prevStable == null) false else (iou(bestRaw640, prevStable) >= 0.20f)
                         stableFrames = if (closeEnough) stableFrames + 1 else 1
                         stableDet640 = bestRaw640
 
-                        // --- EMA in 640 space ---
-                        val prevEma = emaDet640
                         emaDet640 = if (emaDet640 == null) {
                             bestRaw640
                         } else {
@@ -978,90 +1041,56 @@ class MainActivity : ComponentActivity() {
                         }
                         val final640 = emaDet640!!
 
-                        // --- Target change -> OCR reset ---
-                        val changed = isTargetChanged(prevEma, final640)
-                        val newKey = targetKeyFromDet640(final640)
-                        if (changed || (currentTargetKey != 0L && newKey != currentTargetKey)) {
-                            val i = if (prevEma != null) iou(prevEma, final640) else -1f
-                            val c = if (prevEma != null) centerDistanceNorm640(prevEma, final640) else -1f
-                            resetOcrState("targetChanged iou=$i centerNorm=$c key=$currentTargetKey->$newKey")
-                        }
-                        currentTargetKey = newKey
-
-                        // lock decision (after stable frames)
-                        // lock decision (after stable frames)
-                        // ✅ 改成「純視覺鎖定」：避免 OCR 失敗造成跳框/掉框
-                        if (stableFrames >= STABLE_FRAMES_REQUIRED) {
-                            isLocked = true
-                        }
-
-                        // ✅ 移除 evidence 強制解鎖（掉框改由 lostFrames/IoU 追蹤處理）
-                        // OCR 只負責文字，不再影響框的 lock/unlock
-
+                        if (stableFrames >= STABLE_FRAMES_REQUIRED) isLocked = true
 
                         if (isLocked && plateEvidence <= PLATE_EVIDENCE_UNLOCK_TH) {
-                            Log.d("LOCK", "FORCE UNLOCK (evidence=$plateEvidence)")
                             resetTrack()
-                            resetOcrState("force unlock evidence=$plateEvidence")
+                            cleanupOcrTracks(System.currentTimeMillis())
                             overlayView.setDetections(emptyList())
                             return@runOnUiThread
                         }
 
-                        // --- map 640 -> srcPx -> viewNorm (THIS FIXES misalignment) ---
-                        val srcPx = det640ToSrcPx(final640, lb)
-                        val viewNorm = srcPxToViewNorm(srcPx, lb.srcW, lb.srcH, vw, vh)
+                        val candidates640 = ArrayList<Detection>(5)
+                        candidates640.add(final640)
 
-                        val now = System.currentTimeMillis()
-                        val label = when {
-                            !stableText.isNullOrBlank() -> stableText
-                            lastGoodText != null && (now - lastGoodTextMs) <= KEEP_TEXT_MS -> lastGoodText
-                            else -> null
-                        }
+                        val CENTER_DUP_TH = 0.07f
+                        val IOU_DUP_TH = 0.80f
 
-// ✅ 顯示策略：有字就先顯示；沒字才顯示 tracking / plate
-                        val outText = when {
-                            !label.isNullOrBlank() -> label
-                            stableFrames < STABLE_FRAMES_REQUIRED -> "tracking"
-                            else -> "plate"
-                        }
-
-
-                        // Debug (keep)
-                        Log.d("COORD", "lb.src = ${lb.srcW} x ${lb.srcH}, scale=${lb.scale}, padX=${lb.padX}, padY=${lb.padY}")
-                        Log.d("COORD", "overlayDet(viewNorm) = l=${viewNorm.left}, t=${viewNorm.top}, r=${viewNorm.right}, b=${viewNorm.bottom}")
-                        Log.d("COORD", "previewView = $vw x $vh")
-
-                        // --- Multi-box output (max 5) ---
-                        // 主框：final640（追蹤/鎖定/文字）
-                        // 其餘框：同一幀 plateLike 的 Top 分數候選（只畫框，不做 OCR/追蹤）
-                        val outList = ArrayList<Detection>(5)
-
-                        // 1) 主框（最穩）
-                        outList.add(
-                            Detection(
-                                left = viewNorm.left,
-                                top = viewNorm.top,
-                                right = viewNorm.right,
-                                bottom = viewNorm.bottom,
-                                score = final640.score,
-                                classId = 0,
-                                text = outText
-                            )
+                        candidates640.addAll(
+                            plateLike
+                                .sortedByDescending { it.score }
+                                .filter { d ->
+                                    val iouVal = iou(d, final640)
+                                    val centerDist = centerDistanceNorm640(d, final640)
+                                    !(iouVal >= IOU_DUP_TH || centerDist <= CENTER_DUP_TH)
+                                }
+                                .take(4)
                         )
+                        val nowMs = System.currentTimeMillis()
 
-                        // 2) 其他 4 個框（去重：和主框 IoU 太高就略過）
-                        val topMore = plateLike
-                            .sortedByDescending { it.score }
-                            .take(10) // 先多取一些，用來去重後保留到 4 個
-                        for (d0 in topMore) {
-                            if (outList.size >= 5) break
+                        val trackedCands: List<Pair<Long, Detection>> =
+                            assignStableTrackIds(candidates640, nowMs)
 
-                            // 避免同一個框重複出現（和主框幾乎重疊就不再畫）
-                            val i = iou(d0, final640)
-                            if (i >= 0.70f) continue
+                        val outList = ArrayList<Detection>(trackedCands.size)
 
+                        for ((trackId, d0) in trackedCands) {
                             val srcPx0 = det640ToSrcPx(d0, lb)
                             val viewNorm0 = srcPxToViewNorm(srcPx0, lb.srcW, lb.srcH, vw, vh)
+
+                            val st = ocrTracks.getOrPut(trackId) { OcrTrackState() }
+                            st.lastSeenMs = nowMs
+
+                            val label = when {
+                                // 1) 連續命中（weak gate）後的穩定字串
+                                (st.stableCount >= 2 && !st.stableText.isNullOrBlank()) -> st.stableText
+
+                                // 2) 曾經 strong 命中：在保留時間內持續顯示，避免遠距離「一閃就掉字」
+                                (!st.lastGoodText.isNullOrBlank() && (nowMs - st.lastGoodTextMs) <= KEEP_TEXT_MS) -> st.lastGoodText
+
+                                else -> null
+                            }
+
+                            val outText = label ?: "plate"
 
                             outList.add(
                                 Detection(
@@ -1071,69 +1100,50 @@ class MainActivity : ComponentActivity() {
                                     bottom = viewNorm0.bottom,
                                     score = d0.score,
                                     classId = 0,
-                                    text = null // 其他框不顯示字（避免畫面太亂）
+                                    text = outText
                                 )
                             )
                         }
 
                         overlayView.setDetections(outList)
 
-// ---------- OCR ----------
-// Use ORIGINAL bmp (high-res) + srcPx crop to fix mid-distance OCR
+                        val sortedForOcr = trackedCands
+                            .sortedByDescending { it.second.score }
+                            .take(MAX_OCR_PER_FRAME)
 
-// Gate on ORIGINAL final640 (BEFORE forcePlateAspect), to avoid feeding non-plate / too-small ROIs to OCR
-                        val wO = (final640.right - final640.left).coerceAtLeast(1f)
-                        val hO = (final640.bottom - final640.top).coerceAtLeast(1f)
-                        val arO = wO / hO
-                        val hNO = hO / 640f
-                        val areaNO = (wO * hO) / (640f * 640f)
+                        var ocrStarted = 0
+                        for ((trackId, d0) in sortedForOcr) {
+                            if (ocrStarted >= MAX_OCR_PER_FRAME) break
 
-// OCR gate (does NOT affect box drawing / tracking; only skips OCR compute)
-                        val OCR_AR_MIN = 1.75f
-                        val OCR_HN_MIN = 0.055f
-                        val OCR_AREA_MIN = 0.0020f
+                            val wO = (d0.right - d0.left).coerceAtLeast(1f)
+                            val hO = (d0.bottom - d0.top).coerceAtLeast(1f)
+                            val arO = wO / hO
+                            val hNO = hO / 640f
+                            val areaNO = (wO * hO) / (640f * 640f)
 
+                            val OCR_AR_MIN = 1.20f
+                            val OCR_HN_MIN = 0.014f
+                            val OCR_AREA_MIN = 0.00035f
+                            val passOcrGate = (arO >= OCR_AR_MIN) && (hNO >= OCR_HN_MIN) && (areaNO >= OCR_AREA_MIN)
+                            if (!passOcrGate) continue
 
-                        val passOcrGate = (arO >= OCR_AR_MIN) && (hNO >= OCR_HN_MIN) && (areaNO >= OCR_AREA_MIN)
+                            val st = ocrTracks.getOrPut(trackId) { OcrTrackState() }
+                            st.lastSeenMs = nowMs
 
-                        if (!passOcrGate) {
-                            Log.d(
-                                "OCRSKIP",
-                                "skip OCR: ar=${String.format("%.2f", arO)} hN=${String.format("%.3f", hNO)} aN=${String.format("%.5f", areaNO)} " +
-                                        "score=${String.format("%.3f", final640.score)} box=(" +
-                                        "${final640.left.toInt()},${final640.top.toInt()},${final640.right.toInt()},${final640.bottom.toInt()})"
-                            )
-                        } else {
-                            // If passed gate, then expand to expected aspect for cropping (safe)
-                            val ocrDet640 = forcePlateAspect(final640, 2.6f)
+                            val ocrDet640 = forcePlateAspect(d0, 2.6f)
                             val ocrSrcPx = det640ToSrcPx(ocrDet640, lb)
-                            val roiSrc = cropFromSrcBitmap(bmp, ocrSrcPx)
-                            if (roiSrc != null) {
-                                // 1) Ensure enough pixels
-                                val roiForOcr = ensureMinOcrHeight(roiSrc)
-                                Log.d("OCRRECT", "try rectify: roiForOcr=${roiForOcr.width}x${roiForOcr.height} key=$currentTargetKey")
+                            val roiSrc = cropFromSrcBitmap(bmp, ocrSrcPx) ?: continue
 
-                                // 2) Rectify geometry for PP-OCRv4 (minAreaRect + warp + tighten)
-                                val rectified = rectifyPlateRoiForOcr(roiForOcr)
-                                Log.d("OCRRECT", "rectified=${rectified != null} final=${(rectified ?: roiForOcr).width}x${(rectified ?: roiForOcr).height} key=$currentTargetKey")
+                            val roiForOcr = ensureMinOcrHeight(roiSrc)
+                            val rectified = rectifyPlateRoiForOcr(roiForOcr)
+                            val finalRoi = rectified ?: roiForOcr
 
-                                val finalRoi = rectified ?: roiForOcr
-
-                                // 3) Dump for verification (before/after). Keep original dump too if you want.
-                                //    This directly answers: "deskew+tighten lowers blank%?"
-                                if (rectified != null) {
-                                    maybeDumpOcrRoiPair(roiForOcr, finalRoi, currentTargetKey)
-                                } else {
-                                    // fallback: keep your original single dump behavior
-                                    maybeDumpOcrRoi(roiForOcr, currentTargetKey)
-                                }
-
-                                // 4) Run OCR
-                                runOcrIfNeeded(finalRoi, currentTargetKey)
+                            if (runOcrForTrackIfNeeded(finalRoi, trackId, st)) {
+                                ocrStarted++
                             }
                         }
 
-
+                        cleanupOcrTracks(nowMs)
                     }
                 } catch (t: Throwable) {
                     Log.e("CAM", "analyze error", t)
@@ -1144,10 +1154,7 @@ class MainActivity : ComponentActivity() {
 
             val selector = CameraSelector.DEFAULT_BACK_CAMERA
             cameraProvider.unbindAll()
-
-            // NEW: keep the bound Camera for zoom/focus control
             boundCamera = cameraProvider.bindToLifecycle(this, selector, preview, analysis)
-
         }, ContextCompat.getMainExecutor(this))
     }
 
@@ -1157,23 +1164,115 @@ class MainActivity : ComponentActivity() {
         emaDet640 = null
         isLocked = false
         lostFrames = 0
-
-        // ✅ 與初始值一致：避免 reset 後「立刻鎖到異物」
         plateEvidence = -6
     }
 
+    private fun cleanupOcrTracks(nowMs: Long) {
+        val it = ocrTracks.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            val st = e.value
+            val expired = (nowMs - st.lastSeenMs) > TRACK_EXPIRE_MS
+            if (expired && !st.busy.get()) {
+                it.remove()
+            }
+        }
+    }
+
+    private fun runOcrForTrackIfNeeded(roi: Bitmap, trackKey: Long, st: OcrTrackState): Boolean {
+        val now = System.currentTimeMillis()
+
+        val COOLDOWN_AFTER_GOOD_MS = 1200L
+        val cur0 = ocrTracks[trackKey]
+        if (cur0 != null && !cur0.lastGoodText.isNullOrBlank()) {
+            if (now - cur0.lastGoodTextMs < COOLDOWN_AFTER_GOOD_MS) {
+                return false
+            }
+        }
+
+        if (now - st.lastOcrMs < OCR_INTERVAL_MS) return false
+        if (!st.busy.compareAndSet(false, true)) return false
+        st.lastOcrMs = now
+
+        ocrExecutor.execute {
+            try {
+                val roiForOcr = ensureMinOcrHeight(roi)
+                val raw = ocrRec.recognize(roiForOcr)
+                val text = normalizePlateText(raw)
+
+                val alnumCount = text.count { it.isLetterOrDigit() }
+                val okWeak = alnumCount >= 2
+                val okStrong = okWeak && text.length >= 4 && isLikelyPlateText(text)
+
+                runOnUiThread {
+                    val cur = ocrTracks[trackKey]
+                    if (cur == null) {
+                        st.busy.set(false)
+                        return@runOnUiThread
+                    }
+
+                    if (okWeak) {
+                        if (cur.stableText == text) {
+                            cur.stableCount++
+                        } else {
+                            cur.stableText = text
+                            cur.stableCount = 1
+                        }
+                    } else {
+                        cur.stableCount = 0
+                    }
+
+                    val finalText = if (cur.stableCount >= 2) cur.stableText else null
+                    val now2 = System.currentTimeMillis()
+                    if (okStrong && !finalText.isNullOrBlank()) {
+                        cur.lastGoodText = finalText
+                        cur.lastGoodTextMs = now2
+                    }
+
+                    Log.d(
+                        "OCRDBG",
+                        "track=$trackKey raw='$raw' norm='$text' okWeak=$okWeak okStrong=$okStrong stableCount=${cur.stableCount} roi=${roi.width}x${roi.height}"
+                    )
+
+                    st.busy.set(false)
+                }
+            } catch (e: Exception) {
+                Log.e("OCR", "ONNX OCR fail track=$trackKey", e)
+                runOnUiThread { st.busy.set(false) }
+            }
+        }
+
+        return true
+    }
 
     // ---------- Utils ----------
     private fun imageProxyToBitmap(image: androidx.camera.core.ImageProxy): Bitmap {
-        val out = Bitmap.createBitmap(image.width, image.height, Bitmap.Config.ARGB_8888)
-        yuvToRgb.yuvToRgb(image, out)
+        // 1) Convert full buffer (in ImageProxy buffer orientation)
+        val full = Bitmap.createBitmap(image.width, image.height, Bitmap.Config.ARGB_8888)
+        yuvToRgb.yuvToRgb(image, full)
 
+        // 2) Apply CameraX cropRect (align with what PreviewView shows, usually center-crop)
+        //    cropRect is in the buffer coordinate system BEFORE rotation.
+        val cr = image.cropRect
+        val safeLeft = cr.left.coerceIn(0, full.width - 1)
+        val safeTop = cr.top.coerceIn(0, full.height - 1)
+        val safeRight = cr.right.coerceIn(safeLeft + 1, full.width)
+        val safeBottom = cr.bottom.coerceIn(safeTop + 1, full.height)
+
+        val cropped = try {
+            Bitmap.createBitmap(full, safeLeft, safeTop, safeRight - safeLeft, safeBottom - safeTop)
+        } catch (_: Throwable) {
+            // Fallback: if anything odd happens, keep full buffer
+            full
+        }
+
+        // 3) Rotate to upright orientation for your downstream (letterbox / mapping)
         val rot = image.imageInfo.rotationDegrees
-        if (rot == 0) return out
-        val m = Matrix().apply { postRotate(rot.toFloat()) }
-        return Bitmap.createBitmap(out, 0, 0, out.width, out.height, m, true)
-    }
+        if (rot == 0) return cropped
 
+        val m = Matrix().apply { postRotate(rot.toFloat()) }
+        return Bitmap.createBitmap(cropped, 0, 0, cropped.width, cropped.height, m, true)
+    }
     private fun bitmapToFloatCHW(bmp: Bitmap, inputSize: Int): FloatArray {
         val resized = Bitmap.createScaledBitmap(bmp, inputSize, inputSize, true)
         val pixels = IntArray(inputSize * inputSize)
@@ -1194,149 +1293,6 @@ class MainActivity : ComponentActivity() {
         }
         return out
     }
-
-    private fun runOcrIfNeeded(roi: Bitmap, targetKey: Long) {
-        val now = System.currentTimeMillis()
-        if (now - lastOcrMs < OCR_INTERVAL_MS) return
-        if (!ocrBusy.compareAndSet(false, true)) return
-        lastOcrMs = now
-
-        ocrRunningKey = targetKey
-
-        // IMPORTANT: ONNX inference must NOT run on UI thread.
-        ocrExecutor.execute {
-            try {
-                val raw = ocrRec.recognize(roi)
-                val text = normalizePlateText(raw)
-
-                // --------- Two-stage gate (weak -> strong) ----------
-                // weak: any alnum signal >= 2 chars (lets evidence/stable accumulate)
-                val alnumCount = text.count { it.isLetterOrDigit() }
-                val okWeak = alnumCount >= 2
-
-                // strong: your original strict rule + length guard
-                val okStrong = okWeak && text.length >= 4 && isLikelyPlateText(text)
-                // ----------------------------------------------------
-
-                runOnUiThread {
-                    // Drop async result if target already changed
-                    if (ocrRunningKey != currentTargetKey) {
-                        Log.d("OCRDBG", "DROP OCR (key=$ocrRunningKey current=$currentTargetKey)")
-                        ocrBusy.set(false)
-                        return@runOnUiThread
-                    }
-
-                    // Evidence: only reward strong; do NOT punish weak signals
-                    val hasAnyText = text.isNotBlank()
-                    val delta = when {
-                        okStrong -> +1
-                        !hasAnyText -> 0
-                        else -> 0   // was -1, this made OCR "never converge"
-                    }
-
-                    plateEvidence = (plateEvidence + delta)
-                        .coerceIn(-PLATE_EVIDENCE_MAX, PLATE_EVIDENCE_MAX)
-
-                    // Stable: accumulate on weak gate; only "lock in" on strong later
-                    if (okWeak) {
-                        if (stableText == text) {
-                            stableCount++
-                        } else {
-                            stableText = text
-                            stableCount = 1
-                        }
-                    } else {
-                        // do NOT hard reset immediately; just decay
-                        stableCount = 0
-                    }
-
-                    // Final text: require fewer frames for weak stage, but only promote lastGood on strong
-                    val finalText = if (stableCount >= 2) stableText else null
-                    val now2 = System.currentTimeMillis()
-                    if (okStrong && finalText != null && finalText.isNotBlank()) {
-                        lastGoodText = finalText
-                        lastGoodTextMs = now2
-                    }
-
-                    Log.d(
-                        "OCRDBG",
-                        "ONNX OCR raw='$raw' norm='$text' okWeak=$okWeak okStrong=$okStrong evidence=$plateEvidence key=$ocrRunningKey roi=${roi.width}x${roi.height}"
-                    )
-
-                    ocrBusy.set(false)
-                }
-            } catch (e: Exception) {
-                Log.e("OCR", "ONNX OCR fail", e)
-                runOnUiThread { ocrBusy.set(false) }
-            }
-        }
-    }
-
-    // ===== OCR ROI dump state =====
-    @Volatile private var ocrDumpCounter = 0
-
-    private fun maybeDumpOcrRoi(roi: Bitmap, targetKey: Long) {
-        try {
-            // ✅ 改存到 App-specific external files（不需要任何存取權限）
-            // 實際路徑：
-            // /storage/emulated/0/Android/data/com.example.platerecognitiondemo/files/ocr_dump/
-            val baseDir = getExternalFilesDir(null)
-            if (baseDir == null) {
-                Log.e("OCRDUMP", "getExternalFilesDir(null) == null")
-                return
-            }
-
-            val dumpDir = java.io.File(baseDir, "ocr_dump")
-            if (!dumpDir.exists()) dumpDir.mkdirs()
-
-            val ts = System.currentTimeMillis()
-            val fileName = "ocr_roi_${ts}_k${targetKey}_${roi.width}x${roi.height}.jpg"
-            val outFile = java.io.File(dumpDir, fileName)
-
-            java.io.FileOutputStream(outFile).use { fos ->
-                // quality 90：夠清楚也不會太大
-                roi.compress(Bitmap.CompressFormat.JPEG, 90, fos)
-                fos.flush()
-            }
-
-            Log.d("OCRDUMP", "saved ${outFile.absolutePath}")
-
-            // ✅ 通知媒體掃描（非必要，但有時方便用檔案管理器/連線看到）
-            android.media.MediaScannerConnection.scanFile(
-                this,
-                arrayOf(outFile.absolutePath),
-                arrayOf("image/jpeg"),
-                null
-            )
-        } catch (t: Throwable) {
-            Log.e("OCRDUMP", "dump failed", t)
-        }
-    }
-
-
-    /**
-     * Save to app-specific external files:
-     * /Android/data/<package>/files/<subDir>/<fileName>
-     * Android 10+ 不需要額外權限。
-     */
-    private fun saveJpegToAppExternal(
-        bmp: Bitmap,
-        subDir: String,
-        fileName: String,
-        jpegQuality: Int
-    ) {
-        val base = getExternalFilesDir(null) ?: filesDir
-        val dir = java.io.File(base, subDir)
-        if (!dir.exists()) dir.mkdirs()
-
-        val outFile = java.io.File(dir, fileName)
-        java.io.FileOutputStream(outFile).use { fos ->
-            bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(60, 100), fos)
-            fos.flush()
-        }
-    }
-
-
 
     private fun allPermissionsGranted(): Boolean =
         REQUIRED_PERMISSIONS.all {
