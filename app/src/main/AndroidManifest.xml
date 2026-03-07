@@ -1,6 +1,16 @@
+<!-- [REPLACE PATCH] app/src/main/AndroidManifest.xml -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-
+    <!-- [INSERT PATCH] AndroidManifest.xml -->
+    <!-- Anchor: <manifest ...> (root) and before <application ...> -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- [INSERT PATCH] AndroidManifest.xml -->
+    <!-- Anchor: immediately after <uses-permission android:name="android.permission.CAMERA" /> -->
+    <uses-feature android:name="android.hardware.camera" android:required="true" />
+
+    <!-- [NEW] Location permissions -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
 
     <application
         android:allowBackup="true"
