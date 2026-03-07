@@ -198,7 +198,7 @@ class OcrPpOcrV4RecOnnx(
      * - Output CHW float array size = 3*H*W
      */
     private fun bitmapToRgbCHWNormalize(src: Bitmap, dstW: Int, dstH: Int): FloatArray {
-        // 1) Crop vertical margins
+        // 1) Crop vertical margins (keep your original behavior)
         val sw0 = src.width
         val sh0 = src.height
         val cropTop = (sh0 * 0.12f).toInt().coerceIn(0, sh0 - 1)
@@ -211,12 +211,12 @@ class OcrPpOcrV4RecOnnx(
             src
         }
 
-        // 2) Resize by height
+        // 2) Resize by height (keep aspect), cap width to dstW
         val scale = dstH.toFloat() / cropped.height.toFloat()
         val newW = (cropped.width * scale).toInt().coerceIn(1, dstW)
         val resized = Bitmap.createScaledBitmap(cropped, newW, dstH, true)
 
-        // 3) Pad left on white
+        // 3) Pad on WHITE background to dstW x dstH (left aligned)
         val outBmp = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
         val canvas = android.graphics.Canvas(outBmp)
         canvas.drawRGB(255, 255, 255)
@@ -225,59 +225,33 @@ class OcrPpOcrV4RecOnnx(
         val pixels = IntArray(dstW * dstH)
         outBmp.getPixels(pixels, 0, dstW, 0, 0, dstW, dstH)
 
+        // 4) Paddle-style normalize: (x - 0.5) / 0.5  where x is in [0,1]
+        // Output: CHW float array size = 3*H*W
         val hw = dstW * dstH
-
-        // ---- Pass 1: compute grayscale + min/max ----
-        val gray = FloatArray(hw)
-        var gMin = 1f
-        var gMax = 0f
+        val out = FloatArray(3 * hw)
+        var c0 = 0
+        var c1 = hw
+        var c2 = 2 * hw
 
         for (i in 0 until hw) {
             val p = pixels[i]
             val r = ((p shr 16) and 0xFF) / 255f
             val g = ((p shr 8) and 0xFF) / 255f
             val b = (p and 0xFF) / 255f
-            val y = 0.299f * r + 0.587f * g + 0.114f * b // [0..1]
-            gray[i] = y
-            if (y < gMin) gMin = y
-            if (y > gMax) gMax = y
+
+            val rn = (r - 0.5f) / 0.5f
+            val gn = (g - 0.5f) / 0.5f
+            val bn = (b - 0.5f) / 0.5f
+
+            out[c0++] = rn
+            out[c1++] = gn
+            out[c2++] = bn
         }
 
-        // ---- Pass 2: contrast stretch + optional invert + normalize to [-1, +1] ----
-        val out = FloatArray(3 * hw)
-        var c0 = 0
-        var c1 = hw
-        var c2 = 2 * hw
+        // Optional: dump preprocessed input for visual check (no throttle)
+        // dumpBmpToCache("ppocr_in", outBmp)
 
-        val denom = (gMax - gMin).coerceAtLeast(1e-6f)
-
-        // 先用 invert=true 試一次；如果 blank% 沒改善，再改成 false
-        val invert = false
-
-        // ===== REPLACE PATCH START (anchor: for (i in 0 until hw) {) =====
-        for (i in 0 until hw) {
-            var yN = (gray[i] - gMin) / denom          // -> [0..1] (stretch)
-            yN = yN.coerceIn(0f, 1f)
-
-            // mild contrast stretch (OCR-friendly)
-            // 把有效筆劃的灰階拉開、壓掉背景高亮區，CTC 會更容易連續出字
-            yN = ((yN - 0.15f) / 0.70f).coerceIn(0f, 1f)
-
-            if (invert) yN = 1f - yN                  // optional invert
-
-            val n = yN * 2f - 1f                       // -> [-1..+1]
-            out[c0++] = n
-            out[c1++] = n
-            out[c2++] = n
-        }
-// ===== REPLACE PATCH END =====
-
-
-        Log.d(
-            "OCRBIN",
-            "NO_BIN_STRETCH invert=$invert grayMin=$gMin grayMax=$gMax denom=$denom"
-        )
-
+        Log.d("OCRBIN", "PPOCR_STD_RGB_NORM pad=WHITE resized=${newW}x${dstH} out=${dstW}x${dstH}")
         return out
     }
 
